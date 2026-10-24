@@ -3,7 +3,7 @@ import { describe, it, before, after } from 'node:test';
 import { setupTestServer, type TestContext } from '../helpers/setup-server.js';
 import { TOOL_META } from '../../src/tools/toolMeta.js';
 
-const EXPECTED_TOOL_COUNT = 134;
+const EXPECTED_TOOL_COUNT = 135;
 
 const EXPECTED_TOOLS = [
   'manage_accounts',
@@ -30,6 +30,7 @@ const EXPECTED_TOOLS = [
   'createShortcut',
   'lockFile', 'unlockFile',
   'uploadFile', 'downloadFile', 'listPermissions', 'addPermission', 'updatePermission', 'removePermission', 'shareFile', 'getRevisions', 'restoreRevision', 'authGetStatus', 'authListScopes', 'authTestFileAccess',
+  'getDriveImage',
   'listCalendars', 'getCalendarEvents', 'getCalendarEvent',
   'createCalendarEvent', 'updateCalendarEvent', 'deleteCalendarEvent',
   'insertTable', 'editTableCell', 'insertImageFromUrl', 'insertLocalImage',

@@ -1,6 +1,6 @@
 # Tool reference
 
-This server exposes 134 MCP tools across Google Drive, Docs, Sheets, Slides, Calendar, and opt-in Gmail. Tool availability can depend on the granted OAuth scopes. Unless noted otherwise, every tool also accepts the optional top-level `account` parameter described in [Authentication](authentication.md#per-tool-account-selection).
+This server exposes 135 MCP tools across Google Drive, Docs, Sheets, Slides, Calendar, and opt-in Gmail. Tool availability can depend on the granted OAuth scopes. Unless noted otherwise, every tool also accepts the optional top-level `account` parameter described in [Authentication](authentication.md#per-tool-account-selection).
 
 ## Available Tools
 
@@ -241,6 +241,13 @@ different identifiers; neither is accepted as a lock.
   - `documentId`: Document ID
   - `inlineObjectId`: The inline object ID shown in `readGoogleDoc` / `getGoogleDocContent` image placeholders (the `objectId=…` value, e.g. `kix.abc123`)
   - `outputFormat`: `image` (default) returns a native image the model can view; `base64` returns a `{ inlineObjectId, mimeType, byteLength, dataBase64 }` JSON envelope for programmatic use (forwarding, save-to-disk)
+
+- **getDriveImage** - Return a bounded raster preview of a standalone JPG/PNG/WebP file in Drive as a native image block plus JSON provenance, following the vision-preview V1 contract. Orientation is applied, `maxEdge` resizes (never enlarges, 256-2048, default 1600), and `crop` mode takes integer pixel bounds of the oriented original. Emits a typed `image` content block, not base64-in-text.
+  - `fileId`: Drive file ID of the image
+  - `mode`: `preview` (default) or `crop`
+  - `maxEdge`: max output width/height, 256-2048 (default 1600)
+  - `crop`: `{x, y, width, height}` integer pixels of the oriented original — required in `crop` mode
+  - Errors carry `{code, message, retryable}`: `image_unsupported` (non-raster mime or undecodable), `image_too_large` (source/preview/envelope cap exceeded), `permission_denied` (download-restricted or missing scope), `source_unavailable` (download failure). The connector policy allows this under `workspace:read` only.
 
 - **listDocumentTabs** - List all tabs in a Google Doc with their IDs and hierarchy
   - `documentId`: Document ID

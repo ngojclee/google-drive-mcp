@@ -65,6 +65,7 @@ export const TOOL_META: Record<string, ToolMeta> = {
   getRevisions: read(DRIVE_READ_SCOPES),
 
   readTextFile: read(DRIVE_READ_SCOPES),
+  getDriveImage: read(DRIVE_READ_SCOPES),
 
   createTextFile: write(DRIVE_WRITE_SCOPES),
   updateTextFile: write(DRIVE_WRITE_SCOPES),

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { drive_v3 } from 'googleapis';
 import { existsSync, statSync, createReadStream } from 'fs';
+import { createHash } from 'crypto';
 import { Readable } from 'stream';
 import { mkdtemp, readFile, writeFile, rm } from 'fs/promises';
 import { tmpdir } from 'os';
@@ -25,6 +26,23 @@ import { withRetry, UPLOAD_TIMEOUT_MS } from '../utils/retry.js';
 
 const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
 const SHORTCUT_MIME_TYPE = 'application/vnd.google-apps.shortcut';
+
+// --- getDriveImage vision preview V1 limits (contract 2026-10-24) ------------
+// Source download cap: enough for a product photo, still bounded. Decoded
+// pixels and result envelopes are separately capped so a decompression bomb
+// cannot turn a small file into unbounded work.
+const IMAGE_SOURCE_MAX_BYTES = 40 * 1024 * 1024;
+const IMAGE_DECODE_MAX_PIXELS = 40_000_000;
+const IMAGE_DECODE_TIMEOUT_MS = 15_000;
+const IMAGE_PREVIEW_MAX_BYTES = 524_288; // 512 KiB
+const IMAGE_RESULT_MAX_BYTES = 786_432; // 768 KiB
+const IMAGE_SUPPORTED_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+]);
+
+type ImageMimeType = 'image/jpeg' | 'image/png' | 'image/webp';
 
 // MIME types for binary file uploads (extension → MIME)
 const BINARY_MIME_TYPES: Record<string, string> = {
@@ -107,6 +125,39 @@ const CopyFileSchema = z.object({
   newName: z.string().optional(),
   parentFolderId: z.string().optional()
 });
+
+const GetDriveImageCropSchema = z.object({
+  x: z.number().int().min(0),
+  y: z.number().int().min(0),
+  width: z.number().int().min(1),
+  height: z.number().int().min(1),
+});
+
+const GetDriveImageSchema = z.object({
+  fileId: z.string().min(1, "File ID is required"),
+  mode: z.enum(['preview', 'crop']).optional().default('preview'),
+  maxEdge: z.number().int().min(256).max(2048).optional().default(1600),
+  crop: GetDriveImageCropSchema.optional(),
+}).refine(
+  (data) => data.mode !== 'crop' || data.crop !== undefined,
+  { message: "crop is required when mode is 'crop'", path: ['crop'] }
+);
+
+async function streamToBuffer(
+  stream: NodeJS.ReadableStream,
+  maxBytes: number,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream as AsyncIterable<Buffer>) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      throw new Error(`Body exceeded maxBytes ${maxBytes}`);
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
 
 const CreateShortcutSchema = z.object({
   targetFileId: z.string().min(1, "Target file ID is required"),
@@ -535,6 +586,44 @@ export const toolDefinitions: ToolDefinition[] = [
       },
       required: ["fileId", "localPath"]
     }
+  },
+  {
+    name: "getDriveImage",
+    description:
+      "Return a bounded raster preview of a JPG/PNG/WebP Drive file as a " +
+      "native MCP image block plus provenance, following the vision-preview V1 " +
+      "contract. mode=preview (default) or crop with pixel-integer crop bounds " +
+      "of the orientation-corrected original; maxEdge 256-2048 (default 1600), " +
+      "never enlarges. Returns an error envelope for non-image files, " +
+      "download-restricted files, missing consent, oversized or undecodable " +
+      "payloads.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        fileId: { type: "string", description: "ID of the image file" },
+        mode: {
+          type: "string",
+          enum: ["preview", "crop"],
+          description: "preview returns the resized whole image; crop returns the cropped region resized",
+          default: "preview",
+        },
+        maxEdge: {
+          type: "number",
+          description: "Max width/height in pixels, 256-2048 (default 1600)",
+        },
+        crop: {
+          type: "object",
+          description: "Required in crop mode. Integer pixel bounds of the oriented original.",
+          properties: {
+            x: { type: "number" },
+            y: { type: "number" },
+            width: { type: "number" },
+            height: { type: "number" },
+          },
+        },
+      },
+      required: ["fileId"],
+    },
   },
   {
     name: "listPermissions",
@@ -1745,6 +1834,261 @@ export async function handleTool(
         isError: false,
       };
     }
+
+    case "getDriveImage": {
+      const validation = GetDriveImageSchema.safeParse(args);
+      if (!validation.success) {
+        return errorResponse(validation.error.errors[0].message);
+      }
+      const a = validation.data;
+
+      const meta = await withRetry(
+        (signal) => ctx.getDrive().files.get({
+          fileId: a.fileId,
+          fields: 'mimeType,name,size,capabilities{canDownload}',
+          supportsAllDrives: true,
+        }, { signal }),
+        ctx.runtimeConfig,
+        'drive.files.get(getDriveImage.meta)',
+        ctx.log,
+      );
+
+      const mimeType = String(meta.data.mimeType || '');
+      if (!IMAGE_SUPPORTED_MIME_TYPES.has(mimeType)) {
+        return errorResponse(
+          JSON.stringify({
+            code: 'image_unsupported',
+            message: `File is not a raster image (mimeType "${mimeType || 'unknown'}")`,
+            retryable: false,
+          }),
+        );
+      }
+      if (meta.data.capabilities?.canDownload === false) {
+        return errorResponse(
+          JSON.stringify({
+            code: 'permission_denied',
+            message: 'File download is restricted by its owner or sharing policy',
+            retryable: false,
+          }),
+        );
+      }
+      const declaredSize = Number(meta.data.size) || 0;
+      if (declaredSize > IMAGE_SOURCE_MAX_BYTES) {
+        return errorResponse(
+          JSON.stringify({
+            code: 'image_too_large',
+            message: `Source is ${declaredSize} bytes, over the ${IMAGE_SOURCE_MAX_BYTES} download cap`,
+            retryable: false,
+          }),
+        );
+      }
+
+      let rawBuffer: Buffer;
+      try {
+        const resp = await withRetry(
+          (signal): Promise<any> => ctx.getDrive().files.get(
+            { fileId: a.fileId, alt: 'media', supportsAllDrives: true },
+            { responseType: 'stream', signal },
+          ),
+          ctx.runtimeConfig,
+          'drive.files.get(getDriveImage.bytes)',
+          ctx.log,
+        );
+        rawBuffer = await streamToBuffer(resp.data, IMAGE_SOURCE_MAX_BYTES);
+      } catch (err) {
+        const msg = (err as Error)?.message || '';
+        if (msg.includes('maxBytes')) {
+          return errorResponse(
+            JSON.stringify({
+              code: 'image_too_large',
+              message: `Body exceeded the ${IMAGE_SOURCE_MAX_BYTES} download cap`,
+              retryable: false,
+            }),
+          );
+        }
+        return errorResponse(
+          JSON.stringify({
+            code: 'source_unavailable',
+            message: 'Could not download the image content from Drive',
+            retryable: true,
+          }),
+        );
+      }
+
+      const sha256 = createHash('sha256').update(rawBuffer).digest('hex');
+
+      const sharpModule = await import('sharp');
+      const sharp = sharpModule.default;
+
+      const pipeline0 = sharp(rawBuffer, { failOn: 'none' }).rotate();
+      const decodeTimer = setTimeout(() => {
+        pipeline0.destroy();
+      }, IMAGE_DECODE_TIMEOUT_MS);
+      let imageMeta;
+      try {
+        imageMeta = await pipeline0.metadata();
+      } catch (err) {
+        clearTimeout(decodeTimer);
+        return errorResponse(
+          JSON.stringify({
+            code: 'image_unsupported',
+            message: 'Could not decode the image bytes',
+            retryable: false,
+          }),
+        );
+      }
+      clearTimeout(decodeTimer);
+
+      const sourceWidth = imageMeta.width || 0;
+      const sourceHeight = imageMeta.height || 0;
+      if (!sourceWidth || !sourceHeight) {
+        return errorResponse(
+          JSON.stringify({
+            code: 'image_unsupported',
+            message: 'Decoded image has no dimensions',
+            retryable: false,
+          }),
+        );
+      }
+      if (sourceWidth * sourceHeight > IMAGE_DECODE_MAX_PIXELS) {
+        return errorResponse(
+          JSON.stringify({
+            code: 'image_too_large',
+            message: `Decoded ${sourceWidth}x${sourceHeight} exceeds the ${IMAGE_DECODE_MAX_PIXELS} pixel cap`,
+            retryable: false,
+          }),
+        );
+      }
+
+      let pipeline = pipeline0;
+      if (a.mode === 'crop' && a.crop) {
+        const c = a.crop;
+        if (
+          c.x < 0 || c.y < 0 ||
+          c.x + c.width > sourceWidth ||
+          c.y + c.height > sourceHeight
+        ) {
+          return errorResponse(
+            JSON.stringify({
+              code: 'image_unsupported',
+              message: `Crop ${JSON.stringify(c)} is out of bounds for ${sourceWidth}x${sourceHeight}`,
+              retryable: false,
+            }),
+          );
+        }
+        pipeline = pipeline.extract({
+          left: c.x, top: c.y, width: c.width, height: c.height,
+        });
+      }
+
+      const format: ImageMimeType =
+        mimeType === 'image/webp' ? 'image/webp' : mimeType === 'image/png' ? 'image/png' : 'image/jpeg';
+      let preview: Buffer | undefined;
+      let previewWidth = 0;
+      let previewHeight = 0;
+      let previewMime: ImageMimeType = format;
+      let attemptEdge = Math.min(a.maxEdge, Math.max(sourceWidth, sourceHeight));
+      const maxEdgeCap = Math.min(a.maxEdge, Math.max(sourceWidth, sourceHeight));
+      // Shrink edge first, then drop JPEG quality, so a compliant preview is
+      // produced whenever the contract can be satisfied without enlargement.
+      for (; attemptEdge >= 256; attemptEdge = Math.floor(attemptEdge / 2)) {
+        let quality = format === 'image/jpeg' ? 85 : undefined;
+        for (; quality === undefined || quality >= 40; quality = quality === undefined ? undefined : quality - 15) {
+          let candidate = pipeline.clone();
+          candidate = candidate.resize({
+            width: Math.min(a.maxEdge, attemptEdge),
+            height: Math.min(a.maxEdge, attemptEdge),
+            fit: 'inside',
+            withoutEnlargement: true,
+          });
+          if (format === 'image/jpeg') {
+            candidate = candidate.jpeg({ quality, mozjpeg: true });
+          } else if (format === 'image/png') {
+            candidate = candidate.png({ compressionLevel: 9 });
+          } else {
+            candidate = candidate.webp({ quality: quality ?? 80 });
+          }
+          try {
+            const buf = await candidate.toBuffer();
+            const info = await sharp(buf).metadata();
+            if (buf.byteLength <= IMAGE_PREVIEW_MAX_BYTES) {
+              preview = buf;
+              previewWidth = info.width || 0;
+              previewHeight = info.height || 0;
+              previewMime = format;
+              break;
+            }
+          } catch (err) {
+            // Encoding failure is not recoverable by shrinking further.
+            return errorResponse(
+              JSON.stringify({
+                code: 'image_unsupported',
+                message: 'Could not encode a compliant preview',
+                retryable: false,
+              }),
+            );
+          }
+          if (quality === undefined) break;
+        }
+        if (preview) break;
+      }
+
+      if (!preview || previewWidth === 0 || previewHeight === 0) {
+        return errorResponse(
+          JSON.stringify({
+            code: 'image_too_large',
+            message: `Could not produce a preview within the ${IMAGE_PREVIEW_MAX_BYTES} byte limit`,
+            retryable: false,
+          }),
+        );
+      }
+
+      const provenance = {
+        contractVersion: 'vision-preview-v1',
+        source: { provider: 'drive', fileId: a.fileId },
+        original: {
+          width: sourceWidth,
+          height: sourceHeight,
+          mimeType,
+          byteLength: rawBuffer.byteLength,
+        },
+        preview: {
+          width: previewWidth,
+          height: previewHeight,
+          mimeType: previewMime,
+          byteLength: preview.byteLength,
+        },
+        transform: {
+          mode: a.mode,
+          orientationApplied: true,
+          crop: a.mode === 'crop' && a.crop ? a.crop : null,
+        },
+        sourceVersion: sha256,
+      };
+      const provenanceText = JSON.stringify(provenance, null, 2);
+
+      const dataBase64 = preview.toString('base64');
+      const envelopeBytes =
+        dataBase64.length + provenanceText.length + 256;
+      if (envelopeBytes > IMAGE_RESULT_MAX_BYTES) {
+        return errorResponse(
+          JSON.stringify({
+            code: 'image_too_large',
+            message: `Serialized result ${envelopeBytes} exceeds the ${IMAGE_RESULT_MAX_BYTES} envelope cap`,
+            retryable: false,
+          }),
+        );
+      }
+
+      return {
+        content: [
+          { type: 'image', data: dataBase64, mimeType: previewMime },
+          { type: 'text', text: provenanceText },
+        ],
+        isError: false,
+      };
+    }
+
 
     case "listPermissions": {
       const validation = ListPermissionsSchema.safeParse(args);
