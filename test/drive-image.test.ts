@@ -72,6 +72,27 @@ test('getDriveImage rejects a non-raster mime with image_unsupported', async () 
   assert.equal(code, 'image_unsupported');
 });
 
+test('getDriveImage requests a valid Drive fields selector', async () => {
+  const source = await jpegBytes(200, 200);
+  const { ctx, calls } = makeCtx({ meta: { mimeType: 'image/jpeg', size: String(source.byteLength) }, bytes: source });
+  await handleTool('getDriveImage', { fileId: 'f1' }, ctx as never);
+  const metaCall = calls.find(c => c.fields);
+  assert.ok(metaCall, 'files.get must be called with a fields selector');
+  // The previous live failure was an invalid nested selector
+  // capabilities{canDownload}; Drive files.get accepts `capabilities`
+  // on its own and returns every can* flag.
+  assert.equal(metaCall.fields, 'mimeType,name,size,capabilities');
+  assert.ok(!String(metaCall.fields).includes('{'),
+    'fields selector must not contain nested { }');
+});
+
+test('getDriveImage maps download-restricted capability to permission_denied', async () => {
+  const { ctx } = makeCtx({ meta: { mimeType: 'image/jpeg', capabilities: { canDownload: false } } });
+  const res = await handleTool('getDriveImage', { fileId: 'f1' }, ctx as never);
+  assert.equal(res!.isError, true);
+  assert.equal(JSON.parse(res!.content[0].text!.replace(/^Error:\s*/, '')).code, 'permission_denied');
+});
+
 test('getDriveImage rejects download-restricted file with permission_denied', async () => {
   const { ctx } = makeCtx({ meta: { mimeType: 'image/jpeg', capabilities: { canDownload: false } } });
   const res = await handleTool('getDriveImage', { fileId: 'f1' }, ctx as never);

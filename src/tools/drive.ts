@@ -1845,7 +1845,7 @@ export async function handleTool(
       const meta = await withRetry(
         (signal) => ctx.getDrive().files.get({
           fileId: a.fileId,
-          fields: 'mimeType,name,size,capabilities{canDownload}',
+          fields: 'mimeType,name,size,capabilities',
           supportsAllDrives: true,
         }, { signal }),
         ctx.runtimeConfig,
