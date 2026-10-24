@@ -63,6 +63,7 @@ Generated from explicit reviewed policy; unknown tools deny. Account pinned serv
 | getCalendarEvents | workspace:read | Upstream schema validation | calendar.readonly, calendar, calendar.events |
 | getComment | workspace:read | Upstream schema validation | drive.readonly, drive.file, drive |
 | getDocumentInfo | workspace:read | Upstream schema validation | documents, drive.readonly, drive.file, drive |
+| getDriveImage | workspace:read | Upstream schema validation | drive.readonly, drive.file, drive |
 | getGmailMessage | gmail:read | Upstream schema validation | gmail.readonly |
 | getGoogleDocContent | workspace:read | Upstream schema validation | documents, drive.readonly, drive.file, drive |
 | getGoogleDocContentPaginated | workspace:read | Upstream schema validation | documents, drive.readonly, drive.file, drive |

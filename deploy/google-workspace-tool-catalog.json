@@ -229,6 +229,11 @@
       "workspace:read"
     ]
   },
+  "getDriveImage": {
+    "required_scopes": [
+      "workspace:read"
+    ]
+  },
   "getGmailMessage": {
     "required_scopes": [
       "gmail:read"
