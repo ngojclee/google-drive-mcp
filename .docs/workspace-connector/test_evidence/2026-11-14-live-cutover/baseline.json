@@ -1,0 +1,54 @@
+{
+  "service": "google-workspace-connector",
+  "repo": "D:/Python/projects/google-drive-mcp",
+  "scope": "connector-rs/ & Dockerfile.connector ONLY (google-drive-mcp :3110, src/, test/, connectors/google-analytics/ untouched)",
+  "portainer_stack_id": 31,
+  "endpoint_id": 4,
+  "host": "10.21.4.101",
+  "image_registry": "gitea.lengoc.me/apps/google-workspace-connector:lnc-latest",
+  "cutover_started_at": "2026-11-14T10:09:48Z",
+  "commit": "b2ca156",
+  "version": "2.0.0.0",
+  "uid": "1000",
+  "before": {
+    "runtime": "Node 20 mTLS gateway",
+    "vm_rss_kib": 90312,
+    "vm_rss_mib": 88.20,
+    "image_size_bytes": 127498378,
+    "image_size_mb": 127.50
+  },
+  "after": {
+    "runtime": "Rust (axum + rustls mTLS)",
+    "container": "google-mcp-google-workspace-connector-1",
+    "image_id": "sha256:95edab658c68dd57f76d869903e26e5fb18d7e50620a95711a74a172fb5d776a",
+    "vm_rss_kib": 13168,
+    "vm_rss_mib": 12.86,
+    "rss_breakdown_kib": {
+      "docker_init": 660,
+      "google_workspace_connector": 12508
+    },
+    "rss_reduction_pct": 85.4,
+    "image_size_bytes": 34390813,
+    "image_size_mb": 34.39,
+    "image_reduction_pct": 73.0
+  },
+  "live_verification": {
+    "https_health_status": 200,
+    "health_body": {
+      "app": "google-workspace",
+      "status": "ok",
+      "version": "2.0.0.0"
+    },
+    "sibling_google_drive_mcp_3110_status": 200,
+    "sibling_image_unchanged": true,
+    "mcp_business_hub": {
+      "google_workspace__listFolder": "PASS",
+      "google_workspace__search": "PASS",
+      "google_workspace__listCalendars": "Upstream GCP Error (Google Calendar API disabled in project 597861332966; gateway forwarding & auth verified)"
+    }
+  },
+  "rollback": {
+    "image_tag": "google-workspace-connector:rollback-20261114",
+    "legacy_dockerfile": "Dockerfile.connector.node"
+  }
+}
