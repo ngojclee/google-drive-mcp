@@ -1,0 +1,21 @@
+{
+  "entries": [
+    {
+      "path": "\\\\10.21.2.2\\data\\_agentsync\\skills",
+      "include_only": [
+        "lnc-internal-app-blueprint",
+        "lnc-internal-app-migration",
+        "lnc-portainer",
+        "release-portainer-app",
+        "business-mcp-connector",
+        "lnc-ssh",
+        "lnc-security-code-audit",
+        "lnm-ui-ux",
+        "w2-specdrivendev",
+        "w5-round-orchestrator",
+        "w18-e2e-qa-scorecard",
+        "qa-tester-vera"
+      ]
+    }
+  ]
+}

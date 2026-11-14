@@ -1,0 +1,16 @@
+# Architecture — google-workspace-connector (`:3443`) Rust Migration (Track M)
+
+- **Scope Boundary**: Migrate **ONLY** Layer-2 Hub connector (`connector-rs/` + `Dockerfile.connector`, image `gitea.lengoc.me/apps/google-workspace-connector:lnc-latest`, `10.21.4.101:3443`, Stack `31`). Leave Layer-1 `google-drive-mcp` (`:3110`), `src/*`, `test/*`, `Dockerfile`, `package.json`, `.dockerignore`, `deploy/*`, and dirty upstream files **100% untouched**.
+- **Archetype**: Archetype 2A — Hybrid Split (`Node :3110` upstream untouched + `Rust :3443` TLS Hub connector).
+- **Live Baseline (2026-11-14)**:
+  - Node Image: `127,498,378` bytes (`127.50 MB`), `docker stats` `61.20 MiB`.
+  - `/tls` host bind mounted read-only: `/tls/ca.crt` (`644`), `/tls/server.crt` (`644`, `SAN=IP:10.21.4.101`), `/tls/server.key` (`1000:1000 mode 0600`) -> Rust runtime runs strictly as **`USER 1000:1000`**.
+- **Rust Crate Layout (`connector-rs/`, `v2.0.0.0`)**:
+  - `src/lib.rs`: Crate version constants (`2.0.0.0` / `2.0.0`) and idempotent `rustls` ring `CryptoProvider` initialization.
+  - `src/config.rs`: `*_FILE` (trimmed file path + trimmed secret content) and env secret loader supporting both `GOOGLE_CONNECTOR_*` (`portainer-business.yml` / `src/connector/main.ts`) and `CONNECTOR_BEARER` / `DELEGATION_SECRET` / `TLS_CERT_PATH` / `TLS_KEY_PATH` / `PORT` aliases; enforces `>= 32`-char distinct credentials, non-empty pinned `account`, and credential-free/query-free `http`/`https` upstream URL.
+  - `src/security.rs`: Constant-time SHA-256 `Bearer` pairing check + canonical HMAC-SHA256 `v3` and `v4` (`x-mcp-hub-app-id`) delegation verification (`±90s` skew, closed 4-scope allowlist, future-skew retention through `timestamp + 90`, fail-closed `10,000`-entry nonce replay map).
+  - `src/policy.rs`: Compile-time closed catalog via `include_str!("../../deploy/google-workspace-tool-catalog.json")` (91 allowed tools, 26 explicitly blocked tools, unknown tools fail closed, `account` arg denied, `uploadFile` restricted to `contentBase64` without `localPath`, `setElementZOrder` restricted to 4 enum values, `inputSchema.properties` sanitized on `tools/list`).
+  - `src/redact.rs`: Secret leak detector and log/error scrubber blocking configured credentials and OAuth tokens (`access_token`, `refresh_token`, `client_secret`, `private_key`, etc.).
+  - `src/upstream.rs`: Per-operation isolated Streamable HTTP MCP session client (`initialize` -> `notifications/initialized` -> `tools/list` / `tools/call` -> `DELETE` session termination) to `:3110/mcp` with redirect denial, `15s`/`120s`/`135s` timeouts, 20-page cursor cycle guard, and zero inbound header forwarding.
+  - `src/server.rs`: Stateless Streamable HTTP `/mcp` + `/health` Axum router (`max_active = 8` semaphore -> `503 Connector busy`, `2 MiB` body limit, `Mcp-Session-Id` rejected `400`, non-`POST` rejected `405 Allow: POST`, server-side `account` pinning, metadata-only stdout JSON audit).
+  - `src/healthcheck.rs` & `src/main.rs`: `axum-server` (`tls-rustls`, TLS >= 1.2) entrypoint with `SIGTERM`/`SIGINT` graceful shutdown, `--version`, and `--healthcheck` (verifies server TLS cert against `/tls/ca.crt` over `127.0.0.1:${PORT:-3443}/health`, resolving leaf SAN such as `IP:10.21.4.101` so strict TLS verification succeeds inside the container without hairpin NAT).

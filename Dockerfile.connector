@@ -1,9 +1,57 @@
-FROM node:22-slim
+# syntax=docker/dockerfile:1
+
+FROM rust:1-bookworm AS builder
+
+ENV AWS_LC_SYS_CMAKE_BUILDER=0
+
+WORKDIR /build/connector-rs
+
+# 1. Pre-compile crate dependencies for Docker layer caching
+COPY connector-rs/Cargo.toml connector-rs/Cargo.lock* connector-rs/VERSION ./
+RUN mkdir -p src && \
+    printf 'fn main() {}\n' > src/main.rs && \
+    printf '' > src/lib.rs && \
+    cargo build --release && \
+    rm -rf src
+
+# 2. Copy reviewed closed tool catalog + real Rust connector sources
+COPY deploy/google-workspace-tool-catalog.json /build/deploy/google-workspace-tool-catalog.json
+COPY connector-rs/VERSION ./VERSION
+COPY connector-rs/src ./src
+
+# 3. Anti-stub cache invalidation + release compilation + binary verification
+RUN rm -rf target/release/google-workspace-connector \
+           target/release/deps/google_workspace_connector* \
+           target/release/deps/libgoogle_workspace_connector* \
+           target/release/.fingerprint/google_workspace_connector* \
+           target/release/.fingerprint/google-workspace-connector* && \
+    touch src/lib.rs src/main.rs && \
+    cargo build --release && \
+    ./target/release/google-workspace-connector --version | grep -q "2.0.0"
+
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 1000 connector && \
+    useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin connector
+
 WORKDIR /app
-ENV NODE_ENV=production
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
-COPY dist/connector.js ./dist/connector.js
-USER node
+
+COPY --from=builder /build/connector-rs/target/release/google-workspace-connector /usr/local/bin/google-workspace-connector
+
+RUN chmod 0755 /usr/local/bin/google-workspace-connector && \
+    chown 1000:1000 /app && \
+    /usr/local/bin/google-workspace-connector --version
+
+# Live /tls/server.key on 10.21.4.101 is 1000:1000 mode 0600 (read-only /tls bind mount)
+USER 1000:1000
+
 EXPOSE 3443
-ENTRYPOINT ["node", "dist/connector.js"]
+
+HEALTHCHECK --interval=60s --timeout=10s --start-period=20s --retries=3 \
+  CMD ["/usr/local/bin/google-workspace-connector", "--healthcheck"]
+
+ENTRYPOINT ["/usr/local/bin/google-workspace-connector"]
