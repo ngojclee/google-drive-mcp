@@ -49,7 +49,7 @@ import { GOOGLE_CALLBACK_PATH, isLoopbackHost, loadTeamConfig } from './auth/tea
 import { createTeamRuntime, type TeamRuntime } from './auth/team/runtime.js';
 import { coversScopes } from './auth/accountResolver.js';
 import { describeErrorForLog } from './auth/utils.js';
-import { mountAdmin } from './admin.js';
+import { mountAdmin, type AdminRuntimeHandle } from './admin.js';
 
 import * as driveTools from './tools/drive.js';
 import * as docsTools from './tools/docs.js';
@@ -1421,7 +1421,23 @@ function createHttpApp(host: string, options?: CreateHttpAppOptions) {
     .split(',')
     .map((entry) => entry.trim().toLowerCase())
     .filter(Boolean);
-  const allowedHosts = [...new Set([...configuredHosts, 'localhost', '127.0.0.1', '[::1]'])];
+  let publicBaseHost = '';
+  if (process.env.PUBLIC_BASE_URL) {
+    try {
+      publicBaseHost = new URL(process.env.PUBLIC_BASE_URL).hostname.toLowerCase();
+    } catch {
+      // ignore invalid PUBLIC_BASE_URL
+    }
+  }
+  const allowedHosts = [
+    ...new Set([
+      ...configuredHosts,
+      ...(publicBaseHost ? [publicBaseHost] : []),
+      'localhost',
+      '127.0.0.1',
+      '[::1]',
+    ]),
+  ];
 
   if (!teamAuth && !isLoopbackHost(host)) {
     if (!bearerToken || Buffer.byteLength(bearerToken, 'utf8') < 32) {
@@ -1448,9 +1464,26 @@ function createHttpApp(host: string, options?: CreateHttpAppOptions) {
         ? { host, allowedHosts }
         : { host },
   );
+  const rawTrustProxy = (process.env.MCP_TRUST_PROXY ?? process.env.TRUST_PROXY ?? '').trim();
+  if (!teamAuth && rawTrustProxy) {
+    const hops = Number(rawTrustProxy);
+    if (Number.isInteger(hops) && hops >= 0) {
+      app.set('trust proxy', hops);
+    } else if (rawTrustProxy.toLowerCase() === 'true') {
+      app.set('trust proxy', true);
+    } else if (rawTrustProxy.toLowerCase() === 'false') {
+      app.set('trust proxy', false);
+    } else {
+      app.set('trust proxy', rawTrustProxy);
+    }
+  }
   app.get('/healthz', (_req, res) => res.status(200).json({ ok: true }));
+  app.get('/health', (_req, res) =>
+    res.status(200).json({ ok: true, status: 'ok', service: 'google-drive-mcp' }),
+  );
+  let adminRuntime: AdminRuntimeHandle | undefined;
   if (!teamAuth) {
-    mountAdmin(app, {
+    adminRuntime = mountAdmin(app, {
       getSystem: () => ensureAuthSystem(false),
       startConsent: (alias, scopes) => addAccountFlow(alias, false, scopes),
     });
@@ -1493,10 +1526,12 @@ function createHttpApp(host: string, options?: CreateHttpAppOptions) {
       ? [(req: any, res: Response, next: () => void) => {
           const header = req.headers.authorization;
           const match = typeof header === 'string' ? /^Bearer (.+)$/i.exec(header) : null;
-          const provided = Buffer.from(match?.[1] ?? '', 'utf8');
+          const rawSupplied = match?.[1] ?? '';
+          const provided = Buffer.from(rawSupplied, 'utf8');
           const expected = Buffer.from(bearerToken!, 'utf8');
-          const valid = provided.length === expected.length && timingSafeEqual(provided, expected);
-          if (!valid) {
+          const staticValid = provided.length === expected.length && timingSafeEqual(provided, expected);
+          const vaultValid = !staticValid && Boolean(rawSupplied && adminRuntime?.verifyMcpBearer(rawSupplied));
+          if (!staticValid && !vaultValid) {
             res.setHeader('WWW-Authenticate', 'Bearer');
             res.status(401).json({
               jsonrpc: '2.0',
@@ -1507,7 +1542,23 @@ function createHttpApp(host: string, options?: CreateHttpAppOptions) {
           }
           next();
         }]
-      : [];
+      : [(req: any, res: Response, next: () => void) => {
+          const header = req.headers.authorization;
+          if (typeof header === 'string' && header.trim()) {
+            const match = /^Bearer (.+)$/i.exec(header);
+            const rawSupplied = match?.[1] ?? '';
+            if (!rawSupplied || !adminRuntime?.verifyMcpBearer(rawSupplied)) {
+              res.setHeader('WWW-Authenticate', 'Bearer');
+              res.status(401).json({
+                jsonrpc: '2.0',
+                error: { code: -32000, message: 'Unauthorized' },
+                id: null,
+              });
+              return;
+            }
+          }
+          next();
+        }];
   const sessions = new Map<string, HttpSession>();
   const sessionTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
