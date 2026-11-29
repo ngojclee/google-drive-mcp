@@ -12,9 +12,9 @@ pub mod server;
 pub mod upstream;
 
 /// Four-part LuxeClaw version embedded from `connector-rs/VERSION`.
-pub const VERSION: &str = "2.0.0.0";
+pub const VERSION: &str = "2.0.1.0";
 
-/// Cargo package semver (`2.0.0`).
+/// Cargo package semver (`2.0.1`).
 pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default Hub audience for Google Workspace delegated requests.
@@ -35,6 +35,6 @@ mod tests {
     #[test]
     fn embedded_version_matches_constant() {
         assert_eq!(include_str!("../VERSION").trim(), VERSION);
-        assert_eq!(PKG_VERSION, "2.0.0");
+        assert_eq!(PKG_VERSION, "2.0.1");
     }
 }

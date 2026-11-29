@@ -1,6 +1,6 @@
 [package]
 name = "google-workspace-connector"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "Scoped TLS Business MCP Hub connector proxy for google-drive-mcp"
 license = "MIT"

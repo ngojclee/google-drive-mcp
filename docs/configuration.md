@@ -25,6 +25,7 @@ CLI arguments take priority over their environment-variable equivalents. Authent
 | `--token-refresh-timeout=<ms>` | `15000` | Per-attempt timeout for an OAuth access-token refresh; `0` disables it |
 | `--retry-max=<n>` | `3` | Maximum retry attempts on retryable errors (429, 503, 504, timeouts, and network failures); `0` disables retries |
 | `--retry-base-delay=<ms>` | `1000` | Exponential-backoff base delay, capped at 30 seconds with jitter |
+| `--max-body-bytes=<n>` | `4194304` | Maximum accepted request body on `POST /mcp`, in bytes. Applied after Host validation and bearer auth, so an unauthenticated caller is still held to body-parser's default; every other route keeps that default too. A value below 1 falls back to the default, since `express.json({ limit: 0 })` rejects every request. No effect on stdio |
 
 The timeout and retry settings apply to two paths; they are not applied to every Google API request:
 
@@ -75,6 +76,7 @@ Supported scope aliases are `drive`, `drive.file`, `drive.readonly`, `documents`
 | `GOOGLE_DRIVE_MCP_TOKEN_REFRESH_TIMEOUT` | `15000` | Fallback for `--token-refresh-timeout` |
 | `GOOGLE_DRIVE_MCP_RETRY_MAX` | `3` | Fallback for `--retry-max` |
 | `GOOGLE_DRIVE_MCP_RETRY_BASE_DELAY` | `1000` | Fallback for `--retry-base-delay` |
+| `GOOGLE_DRIVE_MCP_MAX_BODY_BYTES` | `4194304` | Fallback for `--max-body-bytes` |
 
 ## HTTP transport
 
@@ -111,8 +113,8 @@ Supported scope aliases are `drive`, `drive.file`, `drive.readonly`, `documents`
 
 | Variable | Description |
 |---|---|
-| `GOOGLE_DRIVE_MCP_ACCESS_TOKEN` | Pre-obtained access token; activates external-token mode |
-| `GOOGLE_DRIVE_MCP_REFRESH_TOKEN` | Optional refresh token |
+| `GOOGLE_DRIVE_MCP_ACCESS_TOKEN` | Pre-obtained access token; activates external-token mode. Ignored when a refresh token is also set |
+| `GOOGLE_DRIVE_MCP_REFRESH_TOKEN` | Refresh token; also activates external-token mode on its own, and is the better choice for a long-running deployment |
 | `GOOGLE_DRIVE_MCP_CLIENT_ID` | Required with a refresh token |
 | `GOOGLE_DRIVE_MCP_CLIENT_SECRET` | Required with a refresh token |
 

@@ -117,11 +117,13 @@ By default a service account acts as itself. Some Google APIs (for example Drive
 
 **Prerequisite:** a Workspace admin must authorize the service account's client ID for the requested scopes under **Admin console > Security > API controls > Manage Domain-wide Delegation**. The scopes granted there must cover the scopes the server requests (see [OAuth Scope Configuration](#oauth-scope-configuration)).
 
+`GOOGLE_APPLICATION_CREDENTIALS` must point at a service account key (`"type": "service_account"`) when `GOOGLE_DRIVE_MCP_SUBJECT` is set. Other credential files it can hold, such as the `authorized_user` file written by `gcloud auth application-default login`, cannot impersonate a user, so the server refuses to start rather than silently act as that file's own identity.
+
 `GOOGLE_DRIVE_MCP_SCOPES` applies in service-account mode too, so you can narrow the JWT to a subset of the delegated scopes.
 
 ### 2. External OAuth Token Mode
 
-Provide a pre-obtained OAuth access token via `GOOGLE_DRIVE_MCP_ACCESS_TOKEN`. This is useful when an external service handles the OAuth flow (e.g., a web app that obtains tokens on behalf of the user).
+Provide pre-obtained OAuth credentials via `GOOGLE_DRIVE_MCP_ACCESS_TOKEN` or `GOOGLE_DRIVE_MCP_REFRESH_TOKEN` — either one activates this mode. This is useful when an external service handles the OAuth flow (e.g., a web app that obtains tokens on behalf of the user). For anything long-running, prefer the refresh token: an access token lives about an hour, while the configuration carrying it lives as long as the deployment.
 
 **Access token only** (no auto-refresh — token will eventually expire):
 ```json
@@ -146,7 +148,6 @@ Provide a pre-obtained OAuth access token via `GOOGLE_DRIVE_MCP_ACCESS_TOKEN`. T
       "command": "npx",
       "args": ["@piotr-agier/google-drive-mcp"],
       "env": {
-        "GOOGLE_DRIVE_MCP_ACCESS_TOKEN": "ya29.a0AfH6SM...",
         "GOOGLE_DRIVE_MCP_REFRESH_TOKEN": "1//0dx...",
         "GOOGLE_DRIVE_MCP_CLIENT_ID": "123456789.apps.googleusercontent.com",
         "GOOGLE_DRIVE_MCP_CLIENT_SECRET": "GOCSPX-..."
@@ -158,10 +159,17 @@ Provide a pre-obtained OAuth access token via `GOOGLE_DRIVE_MCP_ACCESS_TOKEN`. T
 
 | Variable | Required | Description |
 |---|---|---|
-| `GOOGLE_DRIVE_MCP_ACCESS_TOKEN` | Yes (activates mode) | Google OAuth access token |
-| `GOOGLE_DRIVE_MCP_REFRESH_TOKEN` | No | Refresh token for auto-refresh |
+| `GOOGLE_DRIVE_MCP_ACCESS_TOKEN` | One of these two activates the mode | Google OAuth access token |
+| `GOOGLE_DRIVE_MCP_REFRESH_TOKEN` | One of these two activates the mode | Refresh token for auto-refresh |
 | `GOOGLE_DRIVE_MCP_CLIENT_ID` | Required with refresh token | OAuth client ID |
 | `GOOGLE_DRIVE_MCP_CLIENT_SECRET` | Required with refresh token | OAuth client secret |
+
+A refresh token is enough on its own, and for anything long-running it is the
+better configuration: an access token lives about an hour, while the
+configuration carrying it lives as long as the deployment, so a stored access
+token is almost always expired by the time a process starts. When a refresh
+token is present the server ignores any supplied access token and mints a
+fresh one before the first request.
 
 ### 3. Local OAuth Flow (Default)
 
@@ -193,6 +201,8 @@ Every non-admin tool accepts an optional `account` parameter whose value is one 
 3. If exactly one connected account can satisfy the call's scope requirements, it is selected automatically.
 
 **Writes refuse ambiguity.** If two accounts both satisfy a write, the server errors out with the list of eligible aliases and a pointer at `manage_accounts set_default`. Be explicit or pick a default. Reads on an ambiguous call currently require the same explicit choice; cross-account read fanout is planned for a future release.
+
+**Writes name the account that took them.** With more than one account connected, a successful write reply ends with one more text block, `[acting as <email> (<alias>)]`, so a write that landed on the default when you meant another account shows up in the reply. The line is a separate block, so a JSON reply still parses. An account whose email could not be read yet shows `[acting as <alias>]`. Reads, errors and `manage_accounts` replies are left as they are, and with a single account nothing is added.
 
 ### Typical flow
 

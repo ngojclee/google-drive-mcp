@@ -79,6 +79,7 @@ Generated from explicit reviewed policy; unknown tools deny. Account pinned serv
 | hideSheetDimension | workspace:write | Upstream schema validation | spreadsheets, drive.file, drive |
 | insertImageFromUrl | DENY | Unreviewed server URL fetch | documents, drive.file, drive |
 | insertLocalImage | DENY | Server filesystem read | documents, drive.file, drive |
+| insertSheetDimension | workspace:write | Upstream schema validation | spreadsheets, drive.file, drive |
 | insertSlidesImageFromUrl | DENY | Unreviewed URL ingestion | presentations, drive.file, drive |
 | insertSlidesLocalImage | DENY | Server filesystem read | presentations, drive.file, drive |
 | insertSmartChip | workspace:write | Upstream schema validation | documents, drive.file, drive |

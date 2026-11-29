@@ -1,0 +1,35 @@
+{
+  "error": {
+    "code": 403,
+    "message": "Google Slides API has not been used in project example-project before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/slides.googleapis.com/overview?project=example-project then retry. If you enabled this API recently, wait a few minutes for the action to propagate to our systems and retry.",
+    "status": "PERMISSION_DENIED",
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "reason": "SERVICE_DISABLED",
+        "domain": "googleapis.com",
+        "metadata": {
+          "service": "slides.googleapis.com",
+          "containerInfo": "example-project",
+          "consumer": "projects/example-project",
+          "activationUrl": "https://console.developers.google.com/apis/api/slides.googleapis.com/overview?project=example-project",
+          "serviceTitle": "Google Slides API"
+        }
+      },
+      {
+        "@type": "type.googleapis.com/google.rpc.LocalizedMessage",
+        "locale": "en-US",
+        "message": "Google Slides API has not been used in project example-project before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/slides.googleapis.com/overview?project=example-project then retry. If you enabled this API recently, wait a few minutes for the action to propagate to our systems and retry."
+      },
+      {
+        "@type": "type.googleapis.com/google.rpc.Help",
+        "links": [
+          {
+            "description": "Google developers console API activation",
+            "url": "https://console.developers.google.com/apis/api/slides.googleapis.com/overview?project=example-project"
+          }
+        ]
+      }
+    ]
+  }
+}

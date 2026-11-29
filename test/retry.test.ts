@@ -13,6 +13,7 @@ const cfg = (o: Partial<RuntimeConfig> = {}): RuntimeConfig => ({
   maxConcurrentTools: 8,
   maxQueuedTools: 64,
   toolQueueTimeout: 15_000,
+  maxBodyBytes: 0,
   ...o,
 });
 

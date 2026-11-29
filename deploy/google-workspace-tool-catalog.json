@@ -299,6 +299,11 @@
       "workspace:write"
     ]
   },
+  "insertSheetDimension": {
+    "required_scopes": [
+      "workspace:write"
+    ]
+  },
   "insertSmartChip": {
     "required_scopes": [
       "workspace:write"

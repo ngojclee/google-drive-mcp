@@ -12,9 +12,13 @@ import {
   buildServiceAccountAuthOptions,
   validateCredentialsFile,
   describeBypassedTokens,
+  AUTH_MODE_OVERRIDE_ENV_VARS,
+  getActiveAuthMode,
+  createServiceAccountAuth,
 } from '../src/auth/externalAuth.js';
+import { JWT } from 'google-auth-library';
 import { SCOPE_ALIASES } from '../src/auth/scopes.js';
-import { setEnv } from './helpers/env.js';
+import { setEnv, clearAuthModeOverrides } from './helpers/env.js';
 
 // ---------------------------------------------------------------------------
 // Helpers — save & restore env vars around each test
@@ -195,7 +199,19 @@ test('creates OAuth2Client with access token', withEnv(
   },
 ));
 
-test('creates OAuth2Client with full credentials', withEnv(
+// A supplied access token lives about an hour, but the configuration that
+// carries it lives as long as the deployment — so by the time a process
+// starts, the token it was given is almost always long dead. google-auth-
+// library only refreshes when `expiry_date` says the token is expiring:
+//
+//   isTokenExpiring() { return expiryDate ? expiryDate <= now + threshold : false }
+//
+// With no expiry_date that is false, so the client would hand the dead token
+// to the very first request and let Google reject it. When a refresh token is
+// present we therefore do not seed the access token at all, which makes the
+// library's own `!credentials.access_token || isTokenExpiring()` true and
+// mints a fresh token before the first call.
+test('does not seed a supplied access token when a refresh token can replace it', withEnv(
   {
     GOOGLE_DRIVE_MCP_ACCESS_TOKEN: 'ya29.test-token',
     GOOGLE_DRIVE_MCP_REFRESH_TOKEN: '1//refresh-token',
@@ -204,9 +220,86 @@ test('creates OAuth2Client with full credentials', withEnv(
   },
   () => {
     const client = createExternalOAuth2Client();
-    assert.equal(client.credentials.access_token, 'ya29.test-token');
     assert.equal(client.credentials.refresh_token, '1//refresh-token');
+    assert.equal(
+      client.credentials.access_token,
+      undefined,
+      'a stale access token must not be handed to the first request',
+    );
   },
+));
+
+test('the client refreshes before its first request when a refresh token is set', withEnv(
+  {
+    GOOGLE_DRIVE_MCP_ACCESS_TOKEN: 'ya29.test-token',
+    GOOGLE_DRIVE_MCP_REFRESH_TOKEN: '1//refresh-token',
+    GOOGLE_DRIVE_MCP_CLIENT_ID: 'test-client-id',
+    GOOGLE_DRIVE_MCP_CLIENT_SECRET: 'test-client-secret',
+  },
+  () => {
+    const client = createExternalOAuth2Client();
+    // The library's own decision, asserted through it rather than restated:
+    // getAccessTokenAsync() refreshes when this is true. isTokenExpiring is
+    // private to TypeScript but present at runtime, which is what decides.
+    const isTokenExpiring = (client as unknown as { isTokenExpiring(): boolean })
+      .isTokenExpiring.bind(client);
+    const shouldRefresh = !client.credentials.access_token || isTokenExpiring();
+    assert.equal(shouldRefresh, true, 'the library must consider a refresh due');
+  },
+));
+
+test('keeps the access token when there is no refresh token to replace it', withEnv(
+  { GOOGLE_DRIVE_MCP_ACCESS_TOKEN: 'ya29.only-token' },
+  () => {
+    const client = createExternalOAuth2Client();
+    assert.equal(
+      client.credentials.access_token,
+      'ya29.only-token',
+      'without a refresh token the supplied token is all there is',
+    );
+  },
+));
+
+// ---------------------------------------------------------------------------
+// External mode entered by refresh token alone
+// ---------------------------------------------------------------------------
+
+// Keying the mode off the access token forced a deployment that refreshes to
+// keep a dead access token around purely as a mode flag.
+test('isExternalTokenMode returns true for a refresh token with no access token', withEnv(
+  {
+    GOOGLE_DRIVE_MCP_REFRESH_TOKEN: '1//refresh-token',
+    GOOGLE_DRIVE_MCP_CLIENT_ID: 'test-client-id',
+    GOOGLE_DRIVE_MCP_CLIENT_SECRET: 'test-client-secret',
+  },
+  () => { assert.equal(isExternalTokenMode(), true); },
+));
+
+test('validateExternalTokenConfig accepts a refresh token with no access token', withEnv(
+  {
+    GOOGLE_DRIVE_MCP_REFRESH_TOKEN: '1//refresh-token',
+    GOOGLE_DRIVE_MCP_CLIENT_ID: 'test-client-id',
+    GOOGLE_DRIVE_MCP_CLIENT_SECRET: 'test-client-secret',
+  },
+  () => { assert.doesNotThrow(() => validateExternalTokenConfig()); },
+));
+
+test('createExternalOAuth2Client works with a refresh token and no access token', withEnv(
+  {
+    GOOGLE_DRIVE_MCP_REFRESH_TOKEN: '1//refresh-token',
+    GOOGLE_DRIVE_MCP_CLIENT_ID: 'test-client-id',
+    GOOGLE_DRIVE_MCP_CLIENT_SECRET: 'test-client-secret',
+  },
+  () => {
+    const client = createExternalOAuth2Client();
+    assert.equal(client.credentials.refresh_token, '1//refresh-token');
+    assert.equal(client.credentials.access_token, undefined);
+  },
+));
+
+test('validateExternalTokenConfig still rejects neither token being usable', withEnv(
+  { GOOGLE_DRIVE_MCP_ACCESS_TOKEN: '   ' },
+  () => { assert.throws(() => validateExternalTokenConfig(), /ACCESS_TOKEN|REFRESH_TOKEN/); },
 ));
 
 // ---------------------------------------------------------------------------
@@ -360,6 +453,57 @@ test('validateCredentialsFile accepts non-service-account ADC credential types',
   assert.doesNotThrow(() => validateCredentialsFile(externalAccount));
 });
 
+test('validateCredentialsFile rejects a subject on a credential type that cannot impersonate', () => {
+  // GoogleAuth silently drops `subject` for every non-service-account type, so
+  // the server would run as the file's own identity instead of the subject.
+  const cases: Record<string, object> = {
+    authorized_user: { client_id: 'x.apps.googleusercontent.com', client_secret: 'shh', refresh_token: '1//token' },
+    impersonated_service_account: { service_account_impersonation_url: 'https://example.com', source_credentials: {} },
+    external_account: { audience: '//iam.googleapis.com/x', subject_token_type: 'urn:ietf:params:oauth:token-type:jwt' },
+  };
+  for (const [type, fields] of Object.entries(cases)) {
+    const file = writeCredFile(JSON.stringify({ type, ...fields }));
+    assert.throws(() => validateCredentialsFile(file, 'bot@example.com'), (err: Error) => {
+      assert.match(err.message, /GOOGLE_DRIVE_MCP_SUBJECT is set/);
+      assert.ok(err.message.includes(`type "${type}"`), `error should name ${type}`);
+      assert.ok(err.message.includes(file), 'error should name the file');
+      return true;
+    });
+    // Without a subject the same file is still a valid ADC target.
+    assert.doesNotThrow(() => validateCredentialsFile(file));
+  }
+});
+
+test('validateCredentialsFile accepts a subject on a service account key, typed or not', () => {
+  const typed = writeCredFile(JSON.stringify({
+    type: 'service_account',
+    client_email: 'sa@example.iam.gserviceaccount.com',
+    private_key: PRIVATE_KEY,
+  }));
+  assert.doesNotThrow(() => validateCredentialsFile(typed, 'bot@example.com'));
+
+  const untyped = writeCredFile(JSON.stringify({
+    client_email: 'sa@example.iam.gserviceaccount.com',
+    private_key: PRIVATE_KEY,
+  }));
+  assert.doesNotThrow(() => validateCredentialsFile(untyped, 'bot@example.com'));
+});
+
+test('createServiceAccountAuth refuses GOOGLE_DRIVE_MCP_SUBJECT with an authorized_user file', withEnv(
+  {
+    GOOGLE_APPLICATION_CREDENTIALS: writeCredFile(JSON.stringify({
+      type: 'authorized_user',
+      client_id: 'x.apps.googleusercontent.com',
+      client_secret: 'shh',
+      refresh_token: '1//token',
+    })),
+    GOOGLE_DRIVE_MCP_SUBJECT: 'bot@example.com',
+  },
+  async () => {
+    await assert.rejects(createServiceAccountAuth(), /type "authorized_user"/);
+  },
+));
+
 test('validateCredentialsFile never echoes key material into the error', () => {
   // The file holds a private key; a validation error must not leak it.
   const file = writeCredFile(JSON.stringify({ type: 'service_account', private_key: PRIVATE_KEY }));
@@ -375,3 +519,167 @@ test('validateCredentialsFile lets a missing file surface as ENOENT', () => {
     /ENOENT/,
   );
 });
+
+// ---------------------------------------------------------------------------
+// createServiceAccountAuth: domain-wide delegation subject
+//
+// #214 reported that on google-auth-library 9.15, GoogleAuth given
+// { keyFile, clientOptions: { subject } } produced a client that did not
+// impersonate. The buildServiceAccountAuthOptions tests above only pin the
+// options shape; these pin that the subject survives GoogleAuth all the way
+// onto the JWT client, which is what puts it in the token request's `sub`
+// claim. Offline: getClient() only parses the key file, it never signs.
+// ---------------------------------------------------------------------------
+
+function writeServiceAccountKey(): string {
+  return writeCredFile(JSON.stringify({
+    type: 'service_account',
+    client_email: 'sa@example.iam.gserviceaccount.com',
+    private_key: PRIVATE_KEY,
+  }));
+}
+
+test('createServiceAccountAuth hands GOOGLE_DRIVE_MCP_SUBJECT to the JWT client', async () => {
+  const keyFile = writeServiceAccountKey();
+  await withEnv(
+    { GOOGLE_APPLICATION_CREDENTIALS: keyFile, GOOGLE_DRIVE_MCP_SUBJECT: 'bot@example.com' },
+    async () => {
+      const client = await createServiceAccountAuth();
+      assert.ok(client instanceof JWT, 'a service account key must yield a JWT client');
+      assert.equal(client.subject, 'bot@example.com');
+      assert.equal(client.email, 'sa@example.iam.gserviceaccount.com');
+      assert.deepEqual(client.scopes, buildServiceAccountAuthOptions().scopes);
+    },
+  )();
+});
+
+test('createServiceAccountAuth leaves the JWT subject unset without GOOGLE_DRIVE_MCP_SUBJECT', async () => {
+  const keyFile = writeServiceAccountKey();
+  await withEnv({ GOOGLE_APPLICATION_CREDENTIALS: keyFile }, async () => {
+    const client = await createServiceAccountAuth();
+    assert.ok(client instanceof JWT);
+    assert.equal(client.subject, undefined);
+  })();
+});
+
+// ---------------------------------------------------------------------------
+// Messages must name the variable that is actually in force
+// ---------------------------------------------------------------------------
+
+// External-token mode can be activated by either variable, so advice that
+// names only the access token is unactionable for a deployment that sets just
+// the refresh token: unset it and the mode is still on.
+
+test('the bypass warning names the refresh token when that is what forces the mode', withEnv(
+  {
+    GOOGLE_DRIVE_MCP_REFRESH_TOKEN: '1//refresh-token',
+    GOOGLE_DRIVE_MCP_CLIENT_ID: 'id',
+    GOOGLE_DRIVE_MCP_CLIENT_SECRET: 'secret',
+  },
+  () => {
+    const msg = describeBypassedTokens('external_token', '/tmp/tokens.json', true);
+    assert.ok(msg, 'a bypass warning is expected when tokens.json exists');
+    assert.match(msg!, /GOOGLE_DRIVE_MCP_REFRESH_TOKEN/);
+    assert.doesNotMatch(
+      msg!,
+      /Unset GOOGLE_DRIVE_MCP_ACCESS_TOKEN to/,
+      'must not tell the user to unset a variable that is not set',
+    );
+  },
+));
+
+test('the bypass warning lists both token variables when both are set', withEnv(
+  {
+    GOOGLE_DRIVE_MCP_ACCESS_TOKEN: 'ya29.token',
+    GOOGLE_DRIVE_MCP_REFRESH_TOKEN: '1//refresh-token',
+    GOOGLE_DRIVE_MCP_CLIENT_ID: 'id',
+    GOOGLE_DRIVE_MCP_CLIENT_SECRET: 'secret',
+  },
+  () => {
+    const msg = describeBypassedTokens('external_token', '/tmp/tokens.json', true);
+    assert.ok(msg);
+    assert.match(msg!, /GOOGLE_DRIVE_MCP_ACCESS_TOKEN/);
+    assert.match(msg!, /GOOGLE_DRIVE_MCP_REFRESH_TOKEN/);
+  },
+));
+
+// Checking the map against a list copied out of it only proves the two were
+// edited together. Check it against behaviour instead: every variable the map
+// claims forces a mode must actually force that mode on its own. (A variable
+// missing from the map still cannot be found this way — nothing here knows it
+// exists — but every listed one is proven to do what the map says.)
+test('every variable the map lists forces the mode it is listed under', () => {
+  for (const [mode, vars] of Object.entries(AUTH_MODE_OVERRIDE_ENV_VARS)) {
+    for (const name of vars) {
+      const restore = clearAuthModeOverrides({ [name]: 'set-by-the-test' });
+      try {
+        assert.equal(
+          getActiveAuthMode(),
+          mode,
+          `${name} alone should select ${mode}`,
+        );
+      } finally {
+        restore.restore();
+      }
+    }
+  }
+});
+
+test('with nothing set, the mode is local OAuth', () => {
+  const restore = clearAuthModeOverrides();
+  try {
+    assert.equal(getActiveAuthMode(), 'oauth');
+  } finally {
+    restore.restore();
+  }
+});
+
+
+// A variable that is set but empty should be named as the one at fault. Either
+// can enter the mode now, so a fixed name is wrong half the time.
+test('an empty refresh token is reported as the refresh token, not the access token', withEnv(
+  { GOOGLE_DRIVE_MCP_REFRESH_TOKEN: '  ' },
+  () => {
+    assert.throws(
+      () => validateExternalTokenConfig(),
+      (e: Error) => {
+        assert.match(e.message, /GOOGLE_DRIVE_MCP_REFRESH_TOKEN is set but empty/);
+        assert.doesNotMatch(
+          e.message,
+          /GOOGLE_DRIVE_MCP_ACCESS_TOKEN is set but empty/,
+          'must not blame a variable that is not set',
+        );
+        return true;
+      },
+    );
+  },
+));
+
+test('an empty access token is still reported as the access token', withEnv(
+  { GOOGLE_DRIVE_MCP_ACCESS_TOKEN: '   ' },
+  () => {
+    assert.throws(() => validateExternalTokenConfig(), /GOOGLE_DRIVE_MCP_ACCESS_TOKEN is set but empty/);
+  },
+));
+
+test('the bypass warning agrees in number when two variables are set', withEnv(
+  {
+    GOOGLE_DRIVE_MCP_ACCESS_TOKEN: 'ya29.token',
+    GOOGLE_DRIVE_MCP_REFRESH_TOKEN: '1//refresh-token',
+    GOOGLE_DRIVE_MCP_CLIENT_ID: 'id',
+    GOOGLE_DRIVE_MCP_CLIENT_SECRET: 'secret',
+  },
+  () => {
+    const msg = describeBypassedTokens('external_token', '/tmp/tokens.json', true)!;
+    assert.match(msg, /GOOGLE_DRIVE_MCP_ACCESS_TOKEN and GOOGLE_DRIVE_MCP_REFRESH_TOKEN are set/);
+    assert.doesNotMatch(msg, /and GOOGLE_DRIVE_MCP_REFRESH_TOKEN is set/);
+  },
+));
+
+test('the bypass warning stays singular for one variable', withEnv(
+  { GOOGLE_APPLICATION_CREDENTIALS: '/tmp/sa.json' },
+  () => {
+    const msg = describeBypassedTokens('service_account', '/tmp/tokens.json', true)!;
+    assert.match(msg, /GOOGLE_APPLICATION_CREDENTIALS is set/);
+  },
+));

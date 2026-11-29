@@ -13,6 +13,13 @@ export interface RuntimeConfig {
   maxConcurrentTools: number;
   maxQueuedTools: number;
   toolQueueTimeout: number;
+  /**
+   * Maximum accepted request body on the Streamable HTTP transport (bytes).
+   * The SDK's createMcpExpressApp leaves express.json() on body-parser's
+   * 100 KiB default, which a bulk sheets/docs batchUpdate exceeds routinely.
+   * Ignored by the stdio transport, which has no HTTP layer.
+   */
+  maxBodyBytes: number;
 }
 
 export const RUNTIME_DEFAULTS: Readonly<RuntimeConfig> = {
@@ -24,6 +31,7 @@ export const RUNTIME_DEFAULTS: Readonly<RuntimeConfig> = {
   maxConcurrentTools: 8,
   maxQueuedTools: 64,
   toolQueueTimeout: 15_000,
+  maxBodyBytes: 4 * 1024 * 1024,
 };
 
 const DEFAULTS = RUNTIME_DEFAULTS;
@@ -74,6 +82,7 @@ export function loadRuntimeConfig(argv: string[] = process.argv.slice(2)): Runti
     process.env.GOOGLE_DRIVE_MCP_TOOL_QUEUE_TIMEOUT,
     cfg.toolQueueTimeout,
   );
+  cfg.maxBodyBytes = parseIntOr(process.env.GOOGLE_DRIVE_MCP_MAX_BODY_BYTES, cfg.maxBodyBytes);
 
   // CLI args override (numeric flags: --key=value; boolean flags: presence)
   for (const arg of argv) {
@@ -91,6 +100,8 @@ export function loadRuntimeConfig(argv: string[] = process.argv.slice(2)): Runti
       cfg.maxQueuedTools = parseIntOr(arg.split('=')[1], cfg.maxQueuedTools);
     } else if (arg.startsWith('--tool-queue-timeout=')) {
       cfg.toolQueueTimeout = parseIntOr(arg.split('=')[1], cfg.toolQueueTimeout);
+    } else if (arg.startsWith('--max-body-bytes=')) {
+      cfg.maxBodyBytes = parseIntOr(arg.split('=')[1], cfg.maxBodyBytes);
     } else if (arg === '--no-resources') {
       cfg.disableResources = true;
     } else if (arg.startsWith('--no-resources=')) {
@@ -100,6 +111,13 @@ export function loadRuntimeConfig(argv: string[] = process.argv.slice(2)): Runti
       cfg.disableResources = parseBoolEnv(arg.split('=')[1], true);
     }
   }
+
+  // 0 means "off" for retryMax and apiTimeout, but there is no "off" to express
+  // here: express.json({ limit: 0 }) answers every POST with 413, including an
+  // empty object. Anything below one byte falls back to the default rather than
+  // bricking the HTTP transport. Placed after the CLI loop so a flag is covered
+  // as well as the environment variable.
+  if (cfg.maxBodyBytes < 1) cfg.maxBodyBytes = DEFAULTS.maxBodyBytes;
 
   return cfg;
 }

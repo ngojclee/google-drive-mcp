@@ -3,7 +3,7 @@ import { describe, it, before, after } from 'node:test';
 import { setupTestServer, type TestContext } from '../helpers/setup-server.js';
 import { TOOL_META } from '../../src/tools/toolMeta.js';
 
-const EXPECTED_TOOL_COUNT = 135;
+const EXPECTED_TOOL_COUNT = 136;
 
 const EXPECTED_TOOLS = [
   'manage_accounts',
@@ -17,7 +17,7 @@ const EXPECTED_TOOLS = [
   'formatGoogleSheetCells', 'formatGoogleSheetText', 'formatGoogleSheetNumbers',
   'setGoogleSheetBorders', 'mergeGoogleSheetCells', 'addGoogleSheetConditionalFormat',
   'getSpreadsheetInfo', 'appendSpreadsheetRows', 'addSpreadsheetSheet', 'addSheet', 'listSheets', 'renameSheet', 'deleteSheet', 'addDataValidation', 'protectRange', 'addNamedRange',
-  'setColumnWidth', 'setRowHeight', 'autoResizeColumns', 'autoResizeRows', 'hideSheetDimension', 'showSheetDimension',
+  'setColumnWidth', 'setRowHeight', 'autoResizeColumns', 'autoResizeRows', 'insertSheetDimension', 'hideSheetDimension', 'showSheetDimension',
   'addDimensionGroup', 'deleteDimensionGroup', 'updateDimensionGroup', 'listDimensionGroups',
   'listGoogleSheets', 'copyFile',
   'createGoogleSlides', 'updateGoogleSlides',

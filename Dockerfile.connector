@@ -27,7 +27,7 @@ RUN rm -rf target/release/google-workspace-connector \
            target/release/.fingerprint/google-workspace-connector* && \
     touch src/lib.rs src/main.rs && \
     cargo build --release && \
-    ./target/release/google-workspace-connector --version | grep -q "2.0.0"
+    ./target/release/google-workspace-connector --version | grep -q "2.0.1"
 
 
 FROM debian:bookworm-slim AS runtime

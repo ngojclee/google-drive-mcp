@@ -144,14 +144,34 @@ describe('Documentation reference', () => {
   // or `,`, immediately followed by a colon -- e.g. `` `spreadsheetId`,
   // `sheetId`: Spreadsheet and sheet IDs ``. Backticks anywhere else in a
   // bullet are routinely enum members, output field names, or other tools'
-  // names, so only that leading run counts; a bullet with no such leading run
-  // (e.g. `` Target (use one): `index` OR `textToFind` ``) is a free-form note
-  // and is skipped entirely. That is a known blind spot: the `(use one):` and
-  // `Provide either` bullets on the Docs write tools, `styleDocTable`, and
-  // `replaceSlideImage` name the parameters most likely to drift in a
-  // targeting rework, and this gate does not read them. This only checks the
-  // direction that produces a caller-facing bug -- a documented name the
-  // schema doesn't have -- not the reverse (schema parameters the docs omit).
+  // names, so only that leading run counts.
+  //
+  // A second shape also counts as a claim: a short prose label carrying one
+  // parenthetical annotation, e.g. `Target (use one):`, or the literal prefix
+  // `Provide either`, immediately followed by two or more backticked names
+  // joined by `OR`/`or`, `+`, `,`, `/`, or `with`. Each name may carry its
+  // own trailing parenthetical, e.g. `` `startIndex` (1-based, inclusive) ``;
+  // that annotation is skipped over, and any backticks inside it (enum
+  // members such as `` `position` (`before`/`after`) ``) are not claims.
+  // `` Target (use one): `index` OR `textToFind`+`matchInstance` `` claims
+  // `index`, `textToFind`, and `matchInstance` this way. The annotation is
+  // mandatory, not just the colon: a bare label followed by a comma-joined
+  // list is exactly how a response-fields bullet reads (`` Returns: `id`,
+  // `name` ``), and reading that as a parameter claim would fail the build on
+  // output field names the schema never had. Every targeting bullet in the
+  // docs carries an annotation, so requiring one costs no coverage.
+  // Requiring at least one real separator right after the prefix is what
+  // keeps this from firing on an ordinary description bullet like `` Inline
+  // images are surfaced (not dropped): `markdown` renders ... `` (one name,
+  // then prose, no separator).
+  //
+  // Both shapes only ever capture a leading run: whatever comes after the
+  // last separator this gate recognizes goes unread, and any bullet whose
+  // backticks never follow one of these two shapes (a free-form sentence that
+  // merely mentions a name in passing) is skipped entirely. That is the blind
+  // spot that remains. This only checks the direction that
+  // produces a caller-facing bug -- a documented name the schema doesn't have
+  // -- not the reverse (schema parameters the docs omit).
   it('never claims a parameter that is not in the tool\'s schema', () => {
     const allTools = [...docsTools, ...sheetsTools, ...slidesTools, ...driveTools, ...calendarTools, ...gmailTools];
     const schemaByName = new Map(
@@ -176,6 +196,19 @@ describe('Documentation reference', () => {
     const paramBullet = /^ {2}- (.+)$/;
     const leadingClaim = /^((?:`[A-Za-z0-9_]+`\s*[/,]\s*)*`[A-Za-z0-9_]+`)\s*:/;
 
+    // The second claim shape: `Label (annotation): <run>` or `Provide either
+    // <run>`, where `<run>` is two or more backticked names -- each optionally
+    // followed by its own parenthetical -- joined by OR/or, +, `,`, `/`, or
+    // `with`. The annotation is required (a bare `Returns:` label does not
+    // qualify), and so is a real separator between the first and second name:
+    // a free-form bullet that opens with a label, a colon, and a single
+    // backticked name (then prose) is not a claim.
+    const paramToken = '`[A-Za-z0-9_]+`(?:\\s*\\([^()]*\\))?';
+    const paramSep = '\\s*(?:OR|or|with|\\+|,|/)\\s*';
+    const targetingRun = new RegExp(`^(${paramToken}(?:${paramSep}${paramToken})+)`);
+    const targetingPrefix = /^(?:[A-Za-z][A-Za-z ]*)\s*\([^()]*\):\s*/;
+    const provideEitherPrefix = /^Provide either\s+/;
+
     const failures: string[] = [];
     let currentTool: string | null = null;
 
@@ -196,13 +229,27 @@ describe('Documentation reference', () => {
       const paramMatch = paramBullet.exec(line);
       if (!paramMatch) continue;
 
+      let claimText: string | null = null;
       const claim = leadingClaim.exec(paramMatch[1]);
-      if (!claim) continue; // a free-form note, not a parameter claim
+      if (claim) {
+        claimText = claim[1];
+      } else {
+        const prefixMatch = targetingPrefix.exec(paramMatch[1]) ?? provideEitherPrefix.exec(paramMatch[1]);
+        if (prefixMatch) {
+          const run = targetingRun.exec(paramMatch[1].slice(prefixMatch[0].length));
+          if (run) claimText = run[1];
+        }
+      }
+      if (!claimText) continue; // a free-form note, not a parameter claim
 
       const schema = schemaByName.get(currentTool);
       if (!schema) continue; // an unregistered name is caught by the test above
 
-      for (const [, name] of claim[1].matchAll(/`([A-Za-z0-9_]+)`/g)) {
+      // A name's trailing parenthetical is an annotation, not a claim: it can
+      // carry enum members (`` `position` (`before`/`after`) `` on
+      // `insertText`), so it is dropped before the names are read.
+      const claimedNames = claimText.replace(/\([^()]*\)/g, '');
+      for (const [, name] of claimedNames.matchAll(/`([A-Za-z0-9_]+)`/g)) {
         if (!schema.has(name)) {
           failures.push(`${currentTool} claims \`${name}\`, which is not in its schema`);
         }

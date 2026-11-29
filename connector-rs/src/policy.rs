@@ -168,8 +168,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn closed_catalog_covers_expected_109_tools_and_blocks_all_denied_tools() {
-        assert_eq!(catalog().len(), 109);
+    fn closed_catalog_covers_expected_110_tools_and_blocks_all_denied_tools() {
+        assert_eq!(catalog().len(), 110);
 
         for &(blocked_name, _) in BLOCKED_TOOLS {
             assert!(

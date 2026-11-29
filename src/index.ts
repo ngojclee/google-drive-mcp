@@ -3,7 +3,11 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import express from "express";
+import {
+  hostHeaderValidation,
+  localhostHostValidation,
+} from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import {
@@ -45,6 +49,7 @@ import type { AccountOps, AddAccountResult, ToolContext, ToolResult } from './ty
 import { errorResponse } from './types.js';
 import { loadRuntimeConfig, parseBoolEnv, type RuntimeConfig } from './utils/cliArgs.js';
 import { ToolConcurrencyLimiter } from './utils/concurrency.js';
+import { allAuthModeOverrideEnvVars } from './auth/externalAuth.js';
 import { GOOGLE_CALLBACK_PATH, isLoopbackHost, loadTeamConfig } from './auth/team/config.js';
 import { createTeamRuntime, type TeamRuntime } from './auth/team/runtime.js';
 import { coversScopes } from './auth/accountResolver.js';
@@ -213,10 +218,14 @@ function evictAccountClients(alias: string): void {
 function requireLocalOAuthMode(action: string): void {
   const sys = requireAuthSystem();
   if (sys.mode !== 'local-oauth') {
+    // Name the variables actually set rather than a fixed pair: a deployment
+    // forced into this mode by one the list omits would unset what it never
+    // set and hit the same error again.
+    const forcing = allAuthModeOverrideEnvVars().filter((v) => !!process.env[v]);
+    const names = (forcing.length ? forcing : allAuthModeOverrideEnvVars()).join(' and ');
     throw new Error(
       `manage_accounts ${action} is only supported in local-OAuth mode. ` +
-        `Current mode: ${sys.mode}. Unset GOOGLE_APPLICATION_CREDENTIALS and ` +
-        `GOOGLE_DRIVE_MCP_ACCESS_TOKEN to switch to multi-account local OAuth.`,
+        `Current mode: ${sys.mode}. Unset ${names} to switch to multi-account local OAuth.`,
     );
   }
 }
@@ -553,6 +562,21 @@ function withAnnotations<T extends { name: string }>(def: T): T {
   return { ...def, annotations: { readOnlyHint: true } };
 }
 
+/**
+ * With more than one account connected, a write that landed on the default
+ * instead of the intended account reads exactly like success. Ending each
+ * successful write reply with the account that took it makes that visible.
+ * The stamp is a content block of its own, so a reply that is a single JSON
+ * block still parses. Errors pass through unchanged, and so does every reply
+ * in single-account mode, where there is nothing to tell apart.
+ */
+function withActingAccount(result: ToolResult, account: AccountRecord): ToolResult {
+  if (result.isError) return result;
+  // An account whose email lookup failed is stored with email 'unknown'.
+  const who = account.pendingIdentity ? account.alias : `${account.email} (${account.alias})`;
+  return { ...result, content: [...result.content, { type: 'text', text: `[acting as ${who}]` }] };
+}
+
 function normalizeAccountArg(raw: unknown): string | undefined {
   // `null`/`undefined`/empty → "not provided" (resolve against the default).
   // Check null first: `typeof null === 'object'` would otherwise fall into the
@@ -882,6 +906,7 @@ function createMcpServer(config: RuntimeConfig = runtimeConfig): Server {
         await ensureAuthSystem();
         let ctx: ToolContext;
         let toolArgs: Record<string, unknown>;
+        let actingAccount: AccountRecord | undefined;
 
         if (ADMIN_TOOLS.has(toolName)) {
           // Admin tools operate on system-wide state; they run with the default
@@ -910,11 +935,14 @@ function createMcpServer(config: RuntimeConfig = runtimeConfig): Server {
           const account = targeting.accounts[0];
           ctx = await buildToolContext(sessionId, account);
           toolArgs = stripAccountArg(rawArgs);
+          if (meta.opKind === 'write' && sys.store.list().length > 1) {
+            actingAccount = account;
+          }
         }
 
         for (const mod of domainModules) {
           const result = await mod.handleTool(toolName, toolArgs, ctx);
-          if (result !== null) return result;
+          if (result !== null) return actingAccount ? withActingAccount(result, actingAccount) : result;
         }
         return errorResponse('Tool not found');
       });
@@ -1085,6 +1113,9 @@ Options:
   --max-concurrent-tools=<n> Maximum tool calls running at once; 0 disables the limit (default: 8)
   --max-queued-tools=<n>     Maximum tool calls waiting for a worker slot (default: 64)
   --tool-queue-timeout=<ms>  Maximum queue wait before returning a busy error (default: 15000)
+  --max-body-bytes=<n>       Maximum accepted request body on POST /mcp, in bytes (default:
+                             4194304). Other routes keep body-parser's default. Below 1 falls
+                             back to the default. No effect on stdio.
 
 Examples:
   npx @piotr-agier/google-drive-mcp auth
@@ -1111,6 +1142,7 @@ Environment Variables:
   MCP_HTTP_HOST                         HTTP bind address (default: 127.0.0.1)
   MCP_HTTP_BEARER_TOKEN_FILE            File holding shared HTTP bearer (preferred)
   MCP_HTTP_BEARER_TOKEN                 Alternative shared bearer; do not combine with file
+  GOOGLE_DRIVE_MCP_MAX_BODY_BYTES       Maximum accepted request body on POST /mcp in bytes (default: 4194304); other routes keep body-parser's default, and a value below 1 falls back. Mirrored by the --max-body-bytes=<n> flag. Raise it for large batchUpdate calls; no effect on stdio.
 
   Team Mode:
   MCP_TEAM_MODE                         Enable team mode (1/0, true/false; same as --team)
@@ -1132,8 +1164,8 @@ Environment Variables:
   GOOGLE_DRIVE_MCP_SUBJECT              Workspace user to impersonate via domain-wide delegation (optional)
 
   External OAuth Token Mode:
-  GOOGLE_DRIVE_MCP_ACCESS_TOKEN         Pre-obtained Google OAuth access token
-  GOOGLE_DRIVE_MCP_REFRESH_TOKEN        Refresh token for auto-refresh (optional)
+  GOOGLE_DRIVE_MCP_ACCESS_TOKEN         Pre-obtained Google OAuth access token; ignored when a refresh token is also set
+  GOOGLE_DRIVE_MCP_REFRESH_TOKEN        Refresh token for auto-refresh; activates this mode on its own and is preferred for a long-running server
   GOOGLE_DRIVE_MCP_CLIENT_ID            OAuth client ID (required with refresh token)
   GOOGLE_DRIVE_MCP_CLIENT_SECRET        OAuth client secret (required with refresh token)
 `);
@@ -1400,6 +1432,92 @@ interface CreateHttpAppOptions {
   bearerToken?: string;
   /** Hostname allowlist for a single-identity HTTP deployment. */
   allowedHosts?: string[];
+  /** Overrides RuntimeConfig.maxBodyBytes; tests use it to cap small. */
+  maxBodyBytes?: number;
+}
+
+/** Every path `app.post('/mcp')` matches, for middleware that must agree with it. */
+const MCP_PATH = /^\/mcp\/?$/i;
+
+/** The hostnames the SDK's localhostHostValidation() accepts. */
+const LOCALHOST_HOSTS = ['127.0.0.1', 'localhost', '::1'];
+
+/**
+ * The app the SDK's createMcpExpressApp would build, with one difference: POST
+ * /mcp gets a configurable body limit, mounted later by the route itself.
+ *
+ * The helper calls express.json() with no options, so every server built from
+ * it stops at body-parser's 100 KiB default and answers an oversized request
+ * with an Express HTML error page, which an MCP client cannot read. A bulk
+ * sheets or docs batchUpdate passes 100 KiB routinely.
+ *
+ * The raised limit deliberately does NOT apply here. This parser runs before
+ * Host validation, before requireBearerAuth and before the SDK's per-handler
+ * rate limiters, so raising it for every route would let an unauthenticated
+ * caller make the server read and parse megabytes per request — and get past a
+ * spent rate limit with a parse error instead of a 429. Every route except
+ * /mcp keeps body-parser's default; POST /mcp mounts the large parser after
+ * its guards.
+ */
+function buildMcpExpressApp(host: string, allowedHosts: string[] | undefined) {
+  const app = express();
+  // Every path app.post('/mcp') matches: Express routing is case-insensitive
+  // and accepts one trailing slash by default, so an exact '/mcp' comparison
+  // sends /mcp/ and /MCP through the default parser and then answers that
+  // parser's 413 with this route's much larger limit.
+  const defaultJson = express.json();
+  app.use((req, res, next) => (MCP_PATH.test(req.path) ? next() : defaultJson(req, res, next)));
+  if (allowedHosts) {
+    app.use(hostHeaderValidation(allowedHosts));
+  } else if (LOCALHOST_HOSTS.includes(host)) {
+    app.use(localhostHostValidation());
+  } else if (host === '0.0.0.0' || host === '::') {
+    // The helper's third branch. Without it a server bound to all interfaces
+    // starts with neither DNS-rebinding protection nor any notice of its
+    // absence.
+    console.warn(
+      `Warning: Server is binding to ${host} without DNS rebinding protection. ` +
+        'Consider using the allowedHosts option to restrict allowed hosts, ' +
+        'or use authentication to protect your server.',
+    );
+  }
+  return app;
+}
+
+/**
+ * The /mcp body parser, with its failures reported in the protocol the caller
+ * speaks. Express renders a body-parser failure as an HTML error page carrying
+ * a stack trace and absolute paths, which an MCP client cannot parse — the
+ * reason an oversized batchUpdate surfaced as an unreadable error rather than
+ * a stated limit.
+ *
+ * Mapping them here rather than in a trailing error handler keeps the quoted
+ * limit honest: only this parser's failures are answered, so the number in the
+ * message is always the one that fired. A handler mounted at '/mcp' would also
+ * catch the default parser's 413 on /mcp/x, and one at the root would catch the
+ * OAuth routes, which have their own parsers and their own limits.
+ */
+function jsonRpcBodyParser(maxBodyBytes: number): express.RequestHandler {
+  const parse = express.json({ limit: maxBodyBytes });
+  return (req, res, next) =>
+    parse(req, res, (err?: unknown) => {
+      const type = (err as { type?: string } | undefined)?.type;
+      const tooLarge = type === 'entity.too.large';
+      const unparseable = type === 'entity.parse.failed';
+      if (!tooLarge && !unparseable) return next(err);
+      res.status(tooLarge ? 413 : 400).json({
+        jsonrpc: '2.0',
+        error: {
+          // -32000 is what the SDK's transport uses for its own transport-level
+          // rejections (403/406/409); a 413 is the same kind of refusal.
+          code: tooLarge ? -32000 : -32700,
+          message: tooLarge
+            ? `Request body too large (limit ${maxBodyBytes} bytes). Split the call into smaller batches, or raise GOOGLE_DRIVE_MCP_MAX_BODY_BYTES.`
+            : 'Parse error: request body is not valid JSON',
+        },
+        id: null,
+      });
+    });
 }
 
 function createHttpApp(host: string, options?: CreateHttpAppOptions) {
@@ -1457,12 +1575,10 @@ function createHttpApp(host: string, options?: CreateHttpAppOptions) {
   // In team mode the SDK's automatic (localhost-only) Host validation is
   // replaced with an explicit allowlist derived from the issuer URL — for
   // non-localhost binds the SDK otherwise applies no Host validation at all.
-  const app = createMcpExpressApp(
-    teamAuth
-      ? { host, allowedHosts: teamAuth.config.allowedHosts }
-      : allowedHosts.length > 0
-        ? { host, allowedHosts }
-        : { host },
+  const maxBodyBytes = options?.maxBodyBytes ?? runtimeConfig.maxBodyBytes;
+  const app = buildMcpExpressApp(
+    host,
+    teamAuth ? teamAuth.config.allowedHosts : (allowedHosts.length > 0 ? allowedHosts : undefined),
   );
   const rawTrustProxy = (process.env.MCP_TRUST_PROXY ?? process.env.TRUST_PROXY ?? '').trim();
   if (!teamAuth && rawTrustProxy) {
@@ -1565,17 +1681,21 @@ function createHttpApp(host: string, options?: CreateHttpAppOptions) {
   app.use('/mcp', (req, res, next) => {
     const startedAt = Date.now();
     const sessionId = req.headers['mcp-session-id'] as string | undefined;
-    const rpcBody = req.method === 'POST' ? req.body : undefined;
-    const rpcMethod = Array.isArray(rpcBody)
-      ? rpcBody.map((message) => message?.method).filter(Boolean).join(',')
-      : rpcBody?.method;
-    const rpcId = Array.isArray(rpcBody)
-      ? rpcBody.map((message) => message?.id).filter((id) => id !== undefined).join(',')
-      : rpcBody?.id;
+    const getRpcMeta = () => {
+      const rpcBody = req.method === 'POST' ? req.body : undefined;
+      const rpcMethod = Array.isArray(rpcBody)
+        ? rpcBody.map((message) => message?.method).filter(Boolean).join(',')
+        : rpcBody?.method;
+      const rpcId = Array.isArray(rpcBody)
+        ? rpcBody.map((message) => message?.id).filter((id) => id !== undefined).join(',')
+        : rpcBody?.id;
+      return { rpcMethod, rpcId };
+    };
     let finished = false;
 
     res.once('finish', () => {
       finished = true;
+      const { rpcMethod, rpcId } = getRpcMeta();
       log('MCP HTTP response completed', {
         method: req.method,
         rpcMethod,
@@ -1589,6 +1709,7 @@ function createHttpApp(host: string, options?: CreateHttpAppOptions) {
 
     res.once('close', () => {
       if (!finished) {
+        const { rpcMethod, rpcId } = getRpcMeta();
         log('MCP HTTP response aborted', {
           method: req.method,
           rpcMethod,
@@ -1672,7 +1793,7 @@ function createHttpApp(host: string, options?: CreateHttpAppOptions) {
     }
   }
 
-  app.post('/mcp', ...mcpGuards, async (req, res) => {
+  app.post('/mcp', ...mcpGuards, jsonRpcBodyParser(maxBodyBytes), async (req, res) => {
     try {
       const sessionId = req.headers['mcp-session-id'] as string | undefined;
 
@@ -1977,6 +2098,15 @@ export function _addAccountFlowForTesting(
  */
 export function _setTeamRuntimeForTesting(runtime: TeamRuntime | null) {
   teamRuntime = runtime;
+}
+
+/**
+ * Expose `buildMcpExpressApp` directly for integration tests that exercise the
+ * all-interfaces DNS-rebinding warning independently of `createHttpApp`'s
+ * fail-closed non-loopback bearer guard.
+ */
+export function _buildMcpExpressAppForTesting(host: string, allowedHosts?: string[]) {
+  return buildMcpExpressApp(host, allowedHosts);
 }
 
 /**
