@@ -104,6 +104,7 @@ Generated from explicit reviewed policy; unknown tools deny. Account pinned serv
 | protectRange | workspace:write | Upstream schema validation | spreadsheets, drive.file, drive |
 | readGoogleDoc | workspace:read | Upstream schema validation | documents, drive.readonly, drive.file, drive |
 | readGoogleDocPaginated | workspace:read | Upstream schema validation | documents, drive.readonly, drive.file, drive |
+| readJsonRevision | workspace:read | Upstream schema validation | drive.readonly, drive.file, drive |
 | readSmartChips | workspace:read | Upstream schema validation | documents, drive.readonly, drive.file, drive |
 | readTextFile | workspace:read | Upstream schema validation | drive.readonly, drive.file, drive |
 | removePermission | DENY | Sharing administration | drive.file, drive |

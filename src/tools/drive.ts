@@ -28,6 +28,9 @@ import { withRetry, UPLOAD_TIMEOUT_MS } from '../utils/retry.js';
 const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
 const SHORTCUT_MIME_TYPE = 'application/vnd.google-apps.shortcut';
 
+const REVISION_CONTENT_MAX_BYTES = 8 * 1024 * 1024;
+const REVISION_CONTENT_CHUNK_MAX_BYTES = 64 * 1024;
+
 // --- getDriveImage vision preview V1 limits (contract 2026-10-24) ------------
 // Source download cap: enough for a product photo, still bounded. Decoded
 // pixels and result envelopes are separately capped so a decompression bomb
@@ -295,6 +298,17 @@ const GetRevisionsSchema = z.object({
   fileId: z.string().min(1, "File ID is required"),
   pageSize: z.number().int().min(1).max(200).optional().default(50),
   pageToken: z.string().optional(),
+});
+
+const ReadJsonRevisionSchema = z.object({
+  fileId: z.string().min(1).max(512),
+  revisionId: z.string().min(1).max(512),
+  offset: z.number().int().min(0).optional().default(0),
+  length: z.number().int().min(1).max(REVISION_CONTENT_CHUNK_MAX_BYTES)
+    .optional().default(REVISION_CONTENT_CHUNK_MAX_BYTES),
+  expectedSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).refine((data) => data.offset === 0 || !!data.expectedSha256, {
+  message: 'expectedSha256 is required after the first chunk',
 });
 
 const RestoreRevisionSchema = z.object({
@@ -813,6 +827,21 @@ export const toolDefinitions: ToolDefinition[] = [
         pageToken: { type: "string", description: "Page token for pagination" }
       },
       required: ["fileId"]
+    }
+  },
+  {
+    name: "readJsonRevision",
+    description: "Read a bounded chunk of a JSON Drive revision without restoring it. Each call verifies the entire revision and returns its SHA-256; subsequent chunks require that hash.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        fileId: { type: "string", description: "Google Drive file ID" },
+        revisionId: { type: "string", description: "Exact Drive revision ID" },
+        offset: { type: "integer", description: "Byte offset (default 0)" },
+        length: { type: "integer", description: "Maximum chunk bytes (1-65536)" },
+        expectedSha256: { type: "string", description: "Full revision SHA-256 from the first chunk, required for later chunks" }
+      },
+      required: ["fileId", "revisionId"]
     }
   },
   {
@@ -2625,6 +2654,99 @@ export async function handleTool(
         content: [{ type: 'text', text }],
         isError: false,
       };
+    }
+
+    case "readJsonRevision": {
+      const validation = ReadJsonRevisionSchema.safeParse(args);
+      if (!validation.success) return errorResponse(validation.error.errors[0].message);
+      const data = validation.data;
+
+      try {
+        const response = await withRetry(
+          (signal) => ctx.getDrive().revisions.get({
+            fileId: data.fileId,
+            revisionId: data.revisionId,
+            fields: 'id,mimeType,size,modifiedTime,md5Checksum,originalFilename,lastModifyingUser(displayName)',
+          }, { signal }),
+          ctx.runtimeConfig,
+          'drive.revisions.get(jsonMetadata)',
+          ctx.log,
+        );
+        const revision = response.data;
+        if (revision.id !== data.revisionId || revision.mimeType !== 'application/json'
+          || !revision.modifiedTime || !Number.isFinite(Date.parse(revision.modifiedTime))
+          || typeof revision.size !== 'string' || !/^(0|[1-9]\d*)$/.test(revision.size)) {
+          return errorResponse('Revision metadata is missing, inconsistent, or not JSON.');
+        }
+        const size = Number(revision.size);
+        if (!Number.isSafeInteger(size) || size > REVISION_CONTENT_MAX_BYTES || data.offset > size) {
+          return errorResponse('Revision size or requested offset is outside the allowed range.');
+        }
+
+        // Drain inside the retry deadline; no filesystem path or partial bytes are exposed.
+        const bytes = await withRetry(async (signal) => {
+          const media = await ctx.getDrive().revisions.get(
+            { fileId: data.fileId, revisionId: data.revisionId, alt: 'media' },
+            { responseType: 'stream', signal },
+          );
+          const stream = toNodeReadable(media.data);
+          const abort = () => stream.destroy(new Error('Revision read aborted.'));
+          signal.addEventListener('abort', abort, { once: true });
+          if (signal.aborted) abort();
+          try {
+            const chunks: Buffer[] = [];
+            let count = 0;
+            for await (const chunk of stream) {
+              if (!(chunk instanceof Uint8Array)) throw new Error('Invalid byte stream.');
+              count += chunk.byteLength;
+              if (count > size || count > REVISION_CONTENT_MAX_BYTES) {
+                throw new Error('Revision exceeded its declared size.');
+              }
+              chunks.push(Buffer.from(chunk));
+            }
+            if (count !== size) throw new Error('Incomplete revision.');
+            return Buffer.concat(chunks, count);
+          } finally {
+            signal.removeEventListener('abort', abort);
+            stream.destroy();
+          }
+        }, ctx.runtimeConfig, 'drive.revisions.get(jsonMedia)', ctx.log);
+
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+        if (data.expectedSha256 && data.expectedSha256 !== sha256) {
+          return errorResponse('Revision SHA-256 changed; restart from the first chunk.');
+        }
+        if (revision.md5Checksum) {
+          const md5 = createHash('md5').update(bytes).digest('hex');
+          if (!/^[a-f0-9]{32}$/i.test(revision.md5Checksum)
+            || md5 !== revision.md5Checksum.toLowerCase()) {
+            return errorResponse('Revision checksum does not match its metadata.');
+          }
+        }
+        const end = Math.min(data.offset + data.length, size);
+        const chunk = bytes.subarray(data.offset, end);
+        return {
+          content: [{ type: 'text', text: JSON.stringify({
+            source: 'google-drive-revision',
+            fileId: data.fileId,
+            revisionId: data.revisionId,
+            modifiedTime: revision.modifiedTime,
+            originalFilename: revision.originalFilename || null,
+            lastModifyingUser: revision.lastModifyingUser?.displayName || null,
+            mimeType: revision.mimeType,
+            byteLength: size,
+            sha256,
+            driveMd5: revision.md5Checksum || null,
+            offset: data.offset,
+            chunkBytes: chunk.length,
+            contentBase64: chunk.toString('base64'),
+            nextOffset: end < size ? end : null,
+          }) }],
+          isError: false,
+        };
+      } catch {
+        return errorResponse('Revision content is unavailable, incomplete, or invalid; no bytes returned.');
+      }
     }
 
     case "restoreRevision": {

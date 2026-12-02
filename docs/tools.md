@@ -1,6 +1,6 @@
 # Tool reference
 
-This server exposes 136 MCP tools across Google Drive, Docs, Sheets, Slides, Calendar, and opt-in Gmail. Tool availability can depend on the granted OAuth scopes. Unless noted otherwise, every tool also accepts the optional top-level `account` parameter described in [Authentication](authentication.md#per-tool-account-selection).
+This server exposes 137 MCP tools across Google Drive, Docs, Sheets, Slides, Calendar, and opt-in Gmail. Tool availability can depend on the granted OAuth scopes. Unless noted otherwise, every tool also accepts the optional top-level `account` parameter described in [Authentication](authentication.md#per-tool-account-selection).
 
 ## Creating files
 
@@ -123,6 +123,13 @@ Gmail is not included in default OAuth scopes. Enable Gmail API in your Google C
 - **getRevisions** - List revisions for a file
   - `fileId`: File ID
   - `pageSize`: Max revisions to return (optional)
+
+- **readJsonRevision** - Read a bounded chunk of a JSON Drive revision without restoring it
+  - `fileId`: Google Drive file ID
+  - `revisionId`: Exact Drive revision ID
+  - `offset`: Byte offset (optional, default 0)
+  - `length`: Maximum chunk bytes, 1-65536 (optional)
+  - `expectedSha256`: Full revision SHA-256 from the first chunk, required for later chunks (optional)
 
 - **restoreRevision** - Restore a file from a selected revision (safety-confirmed)
   - `fileId`: File ID

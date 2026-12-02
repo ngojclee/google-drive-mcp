@@ -63,6 +63,7 @@ export const TOOL_META: Record<string, ToolMeta> = {
   downloadFile: read(DRIVE_READ_SCOPES),
   listPermissions: read(DRIVE_READ_SCOPES),
   getRevisions: read(DRIVE_READ_SCOPES),
+  readJsonRevision: read(DRIVE_READ_SCOPES),
 
   readTextFile: read(DRIVE_READ_SCOPES),
   getDriveImage: read(DRIVE_READ_SCOPES),
