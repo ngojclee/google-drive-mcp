@@ -11,6 +11,7 @@ services:
     command: [start, --transport, http, --host, 0.0.0.0, --port, "3110", --no-resources]
     environment:
       NODE_ENV: production
+      NODE_OPTIONS: --max-old-space-size=384
       GOOGLE_DRIVE_OAUTH_CREDENTIALS: /config/gcp-oauth.keys.json
       GOOGLE_DRIVE_MCP_TOKEN_PATH: /config/tokens.json
       GOOGLE_DRIVE_MCP_SCOPES: ${GOOGLE_MCP_SCOPES:?Preserve current Google OAuth scopes}
