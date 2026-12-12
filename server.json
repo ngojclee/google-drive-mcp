@@ -9,7 +9,7 @@
         "id": "1028345101"
     },
     "websiteUrl": "https://github.com/piotr-agier/google-drive-mcp#readme",
-    "version": "2.14.1",
+    "version": "2.15.0",
     "icons": [
         {
             "src": "https://raw.githubusercontent.com/ngojclee/google-drive-mcp/master/docs/icon.png",
@@ -21,7 +21,7 @@
         {
             "registryType": "npm",
             "identifier": "@piotr-agier/google-drive-mcp",
-            "version": "2.14.1",
+            "version": "2.15.0",
             "runtimeHint": "npx",
             "transport": {
                 "type": "stdio"

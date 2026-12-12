@@ -14,6 +14,12 @@ export interface RuntimeConfig {
   maxQueuedTools: number;
   toolQueueTimeout: number;
   /**
+   * Turns off every tool input that names a path on the server's own disk
+   * (src/tools/hostPaths.ts). For a hosted deployment, where the caller is not
+   * the person who owns the machine. Team mode denies those paths regardless.
+   */
+  disableHostFiles: boolean;
+  /**
    * Maximum accepted request body on the Streamable HTTP transport (bytes).
    * The SDK's createMcpExpressApp leaves express.json() on body-parser's
    * 100 KiB default, which a bulk sheets/docs batchUpdate exceeds routinely.
@@ -31,6 +37,7 @@ export const RUNTIME_DEFAULTS: Readonly<RuntimeConfig> = {
   maxConcurrentTools: 8,
   maxQueuedTools: 64,
   toolQueueTimeout: 15_000,
+  disableHostFiles: false,
   maxBodyBytes: 4 * 1024 * 1024,
 };
 
@@ -82,6 +89,7 @@ export function loadRuntimeConfig(argv: string[] = process.argv.slice(2)): Runti
     process.env.GOOGLE_DRIVE_MCP_TOOL_QUEUE_TIMEOUT,
     cfg.toolQueueTimeout,
   );
+  cfg.disableHostFiles = parseBoolEnv(process.env.GOOGLE_DRIVE_MCP_DISABLE_HOST_FILES, cfg.disableHostFiles);
   cfg.maxBodyBytes = parseIntOr(process.env.GOOGLE_DRIVE_MCP_MAX_BODY_BYTES, cfg.maxBodyBytes);
 
   // CLI args override (numeric flags: --key=value; boolean flags: presence)
@@ -109,6 +117,13 @@ export function loadRuntimeConfig(argv: string[] = process.argv.slice(2)): Runti
       // override a truthy GOOGLE_DRIVE_MCP_DISABLE_RESOURCES). An unrecognized
       // value falls back to the bare-flag intent (disable).
       cfg.disableResources = parseBoolEnv(arg.split('=')[1], true);
+    } else if (arg === '--no-host-files') {
+      cfg.disableHostFiles = true;
+    } else if (arg.startsWith('--no-host-files=')) {
+      // Same shape as --no-resources: the bare flag disables, =false re-enables,
+      // and an unrecognized value keeps the bare-flag intent. For this flag that
+      // is also the safe side: a typo leaves host files off.
+      cfg.disableHostFiles = parseBoolEnv(arg.split('=')[1], true);
     }
   }
 
